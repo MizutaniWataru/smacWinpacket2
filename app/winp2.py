@@ -17,6 +17,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from asyncsocket import AsyncSocket
 import smacdb as smac
 
+import logging
+from logging.handlers import TimedRotatingFileHandler
+
 
 WINP2_WINSOCKET2_PATH = "/tmp/winsocket2"
 WINP2_CONFIG_SOCKET_PATH = "/tmp/cwinp2"
@@ -47,6 +50,45 @@ PACKET_LEN = 192
 STX = b"\x02"
 ID_SECTION = b"\xff\xff\xff\x90\x76\x31"
 RESERVED_SECTION = b"\x00" * 66
+
+LOG_PATH = "/root/log/"
+
+logger = logging.getLogger("broker_logger")
+logger.setLevel(logging.INFO)
+handler = TimedRotatingFileHandler(
+        filename=LOG_PATH+'winp2.log',
+        when="midnight",
+        interval=1,
+        backupCount=7,
+        encoding='utf-8',
+        utc=False
+)
+formatter = logging.Formatter('%(asctime)s [%(levelname)s]  %(message)s')
+handler.setFormatter(formatter)
+handler.setLevel(logging.INFO)
+logger.addHandler(handler)
+logger.info("process start")
+
+_logged_send_errors = set()
+
+def log_send_error(channel, host, port, phase, error):
+    reason = type(error).__name__
+    key = (channel, host, port, phase, reason)
+    if key in _logged_send_errors:
+        return
+    _logged_send_errors.add(key)
+    logger.error(
+        f"{channel} TCP {phase} failed: host={host}, port={port}, "
+        f"reason={reason}, detail={str(error)}"
+    )
+
+def reset_send_errors(channel, host, port):
+    global _logged_send_errors
+    _logged_send_errors = {
+        key for key in _logged_send_errors
+        if key[:3] != (channel, host, port)
+    }
+
 
 
 class Packet192BytePos:
@@ -229,6 +271,7 @@ async def connect_tcp_once(
             interval_sec=warn_interval_sec,
             msg=f"{log_prefix}[WARN] tcp connect failed: {e} -> drop",
         )
+        log_send_error(log_prefix, host, port, "connect", e)
         return None
 
 
@@ -530,6 +573,7 @@ class Packet192Connection:
                     interval_sec=self.sent_log_interval_sec,
                     msg=msg,
                 )
+                reset_send_errors("[winp2][packet192]", self.dest_host, self.dest_port)
                 return True
             except Exception as e:
                 rate_limited_print(
@@ -537,6 +581,7 @@ class Packet192Connection:
                     interval_sec=WINP2_LOG_INTERVAL_SEC,
                     msg=f"[winp2][WARN] packet192 send failed: {e} -> close",
                 )
+                log_send_error("[winp2][packet192]", self.dest_host, self.dest_port, "send", e)
                 await self._close()
                 return False
 
@@ -635,6 +680,7 @@ class WinfTcpClient:
                 self._writer.write(frame)
                 await asyncio.wait_for(self._writer.drain(), timeout=self.write_timeout_sec)
                 self.pkt_no = (self.pkt_no + 1) & 0xFF
+                reset_send_errors("[winp2][winf]", self.host, self.port)
                 return True
             except Exception as e:
                 rate_limited_print(
@@ -642,6 +688,7 @@ class WinfTcpClient:
                     interval_sec=WINP2_LOG_INTERVAL_SEC,
                     msg=f"[winp2][winf][WARN] tcp send failed: {e} -> drop",
                 )
+                log_send_error("[winp2][winf]", self.host, self.port, "send", e)
                 await self._close()
                 return False
 
