@@ -665,32 +665,41 @@ class WinfTcpClient:
             )
             frame = struct.pack(">H", len(payload)) + payload
 
-            if self._writer is None:
-                self._writer = await connect_tcp_once(
-                    self.host,
-                    self.port,
-                    self.connect_timeout_sec,
-                    "[winp2][winf]",
-                )
+            for may_retry in (True, False):
                 if self._writer is None:
-                    return False
+                    self._writer = await connect_tcp_once(
+                        self.host,
+                        self.port,
+                        self.connect_timeout_sec,
+                        "[winp2][winf]",
+                    )
+                    if self._writer is None:
+                        return False
 
-            try:
-                assert self._writer is not None
-                self._writer.write(frame)
-                await asyncio.wait_for(self._writer.drain(), timeout=self.write_timeout_sec)
-                self.pkt_no = (self.pkt_no + 1) & 0xFF
-                reset_send_errors("[winp2][winf]", self.host, self.port)
-                return True
-            except Exception as e:
-                rate_limited_print(
-                    key=f"[winp2][winf]|send_failed|{self.host}:{self.port}",
-                    interval_sec=WINP2_LOG_INTERVAL_SEC,
-                    msg=f"[winp2][winf][WARN] tcp send failed: {e} -> drop",
-                )
-                log_send_error("[winp2][winf]", self.host, self.port, "send", e)
-                await self._close()
-                return False
+                try:
+                    assert self._writer is not None
+                    self._writer.write(frame)
+                    await asyncio.wait_for(self._writer.drain(), timeout=self.write_timeout_sec)
+                    self.pkt_no = (self.pkt_no + 1) & 0xFF
+                    reset_send_errors("[winp2][winf]", self.host, self.port)
+                    return True
+                except Exception as e:
+                    retry = may_retry and isinstance(e, TimeoutError)
+                    action = "reconnect and retry" if retry else "drop"
+                    rate_limited_print(
+                        key=f"[winp2][winf]|send_failed|{self.host}:{self.port}",
+                        interval_sec=WINP2_LOG_INTERVAL_SEC,
+                        msg=f"[winp2][winf][WARN] tcp send failed: {e} -> {action}",
+                    )
+                    log_send_error("[winp2][winf]", self.host, self.port, "send", e)
+                    # Discard pending writes so a stalled peer cannot block reconnection.
+                    writer = self._writer
+                    self._writer = None
+                    if writer is not None:
+                        writer.transport.abort()
+                    if not retry:
+                        break
+            return False
 
 
 async def run_bridge(
